@@ -1,6 +1,6 @@
 # ARCHITECTURE.md — Merreis: Curva de Valor Inteligente
 
-**Versão:** 1.0  
+**Versão:** 2.0  
 **Data:** 2026-11-30  
 **Status:** Decisões arquiteturais aprovadas — pronto para implementação  
 **Projeto:** Merreis (Standalone Product)  
@@ -21,20 +21,20 @@
 │   SOURCES    │     │  (Playwright)│     │  (Schema)    │     │  (Rules)     │
 │              │     │              │     │              │     │              │
 │ • Lojas BR   │     │ • Navega     │     │ • HTML/JSON  │     │ • Identidade │
-│ • Comparadores    │ • Extrai       │     │   → Canonical│     │ • Preço      │
+│ • Comparadores │ • Extrai       │     │   → Canonical│     │ • Preço      │
 │ • Qualidade  │     │ • Retorna    │     │   Product/   │     │   Efetivo    │
 │ • Comunidades│     │   Raw Data   │     │   Offer      │     │ • Reputação  │
 └──────────────┘     └──────────────┘     └──────────────┘     └──────┬───────┘
                                                                        │
 ┌──────────────┐     ┌──────────────┐     ┌──────────────┐             │
-│   STORE      │◀────│   SCORER     │◀────│  BASELINE    │◀────────────┘
-│  (SQLite)    │     │  (Outliers)  │     │ (Regression) │
+│  SESSION LOG │◀────│   SCORER     │◀────│  BASELINE    │◀────────────┘
+│  + CACHE     │     │  (Outliers)  │     │ (Regression) │
 │              │     │              │     │              │
-│ • Products   │     │ • Marginal   │     │ • Logistic   │
-│ • Offers     │     │   Efficiency │     │   Regression │
-│ • Evidence   │     │ • 2σ Outlier │     │ • Per        │
-│ • Baselines  │     │ • 4-Section  │     │   Subcategory│
-│ • Alerts     │     │   Classify   │     │ • R² ≥ 0.75  │
+│ • Sessions   │     │ • Marginal   │     │ • Logistic   │
+│ • Evidence   │     │   Efficiency │     │   Regression │
+│ • Cache      │     │ • 2σ Outlier │     │ • Per        │
+│   (quality,  │     │ • 4-Section  │     │   Subcategory│
+│    offers)   │     │   Classify   │     │ • R² ≥ 0.75  │
 └──────────────┘     └──────────────┘     └──────────────┘
          │                   │                   │
          ▼                   ▼                   ▼
@@ -45,9 +45,9 @@
 │  (Typer)        │  (Textual)      │   (FastAPI)     │  (merreis-value-     │
 │                 │                 │                 │   curve)              │
 │ merreis         │ merreis         │ /discover       │ /merreis-value-curve  │
-│ descobrir ...   │ dashboard       │ /validate       │   discover ...        │
-│ merreis         │                 │ /watch          │                       │
-│ validar ...     │                 │ /alerts         │                       │
+│ descobrir ...   │ dashboard       │ /validate       │                       │
+│ merreis         │                 │ /catalog        │                       │
+│ validar ...     │                 │                 │                       │
 └─────────────────┴─────────────────┴─────────────────┴───────────────────────┘
 
 ┌─────────────────────────────────────────────────────────────────────────────┐
@@ -68,15 +68,14 @@
 
 | Layer | Choice | Justification |
 |-------|--------|---------------|
-| **Language** | Python 3.11+ | Ecosystem (Playwright, FastAPI, Typer, Pydantic, SQLModel), type safety, performance |
+| **Language** | Python 3.11+ | Ecosystem (Playwright, FastAPI, Typer, Pydantic), type safety, performance |
 | **Core Framework** | No framework — pure Python modules | Zero dependencies, full control, YAGNI, testable |
 | **CLI** | Typer | Modern, type-hint based, auto-completion, Rich integration |
 | **TUI** | Textual | Native Python, reactive, CSS styling, runs in terminal |
 | **API** | FastAPI | Async, OpenAPI auto-gen, Pydantic validation, Uvicorn |
 | **Web Scraping** | Playwright (Python) | Real browser, handles JS, stealth mode, screenshots for evidence |
 | **Data Validation** | Pydantic v2 | Fast, strict schemas, serialization, JSON Schema export |
-| **Database** | SQLite + SQLModel | Embedded, zero-config, ACID, SQLModel = Pydantic + SQLAlchemy |
-| **Scheduling** | APScheduler | Mature, persistent jobs, timezone-aware, SQLite job store |
+| **Persistence** | Session logs (MD) + JSON cache | Append-only, human-readable, zero-config, no migrations |
 | **Config** | Pydantic Settings (BaseSettings) | Env vars + .env + YAML, validation, nested models |
 | **Testing** | pytest + pytest-asyncio | TDD mandatory, fixtures, parametrize, coverage |
 | **Lint/Format** | Ruff + Black | Fast, comprehensive, drop-in for flake8/isort/black |
@@ -88,9 +87,8 @@
 - ❌ ECC runtime / framework inheritance — Merreis is standalone product
 - ❌ Django/Flask — overkill, sync-first
 - ❌ Scrapy — Playwright handles dynamic sites better
-- ❌ PostgreSQL — embedded SQLite is sufficient, portable
-- ❌ Redis — APScheduler SQLite job store covers scheduling
-- ❌ Celery — no distributed workers needed (single-process CLI/TUI/API)
+- ❌ SQLite/SQLModel/APScheduler — replaced by session logs + JSON cache (simpler, always fresh)
+- ❌ Redis/Celery — no distributed workers needed
 
 ---
 
@@ -100,39 +98,36 @@
 merreis/
 ├── core/                      # Deterministic orchestration (TDD mandatory)
 │   ├── __init__.py
-│   ├── models.py              # Pydantic models: Product, Offer, Evidence, QualityScore, Baseline, ScoredProduct, Alert
-│   ├── store.py               # SQLite CRUD + migrations + indexes (SQLModel)
+│   ├── models.py              # Pydantic models: Product, Offer, Evidence, QualityScore, Baseline, ScoredProduct
+│   ├── session_log.py         # Session logging: write_session(), get_recent_context()
+│   ├── cache.py               # JSON cache: quality_scores (7d TTL), offers (1h TTL)
 │   ├── fetcher.py             # Playwright: navigate, extract selectors, return raw HTML + JSON
 │   ├── normalizer.py          # Raw HTML/JSON → canonical schema (models.py)
 │   ├── verifier.py            # Identity (GTIN/MPN), effective price, seller reputation
 │   ├── baseline.py            # Logistic regression price → expected_quality per subcategory
 │   ├── scorer.py              # Marginal efficiency + 2σ outliers → 4-section classification
-│   ├── scheduler.py           # APScheduler: periodic checks for active alerts (30min default)
 │   └── config.py              # Pydantic Settings: all runtime config
 │
 ├── agents/                    # Specialized subagents (Claude Code + ECC)
 │   ├── merreis-researcher.md  # Multi-source collection BR (WebFetch, WebSearch, Bash)
 │   ├── merreis-analyst.md     # Baseline, scoring, outliers (Python, data analysis)
 │   ├── merreis-validator.md   # Single link → full verdict (WebFetch, validation)
-│   ├── merreis-monitor.md     # Continuous watch + alert (scheduler integration)
 │   └── merreis-builder.md     # Implements core/ + CLI (ponytail + tdd-workflow)
 │
-├── data/                      # Persistent state + curated knowledge
+├── data/                      # Curated knowledge (source of truth, in repo)
 │   ├── products.yaml          # Catalog: model → {identifiers, variants, specs_chave}
 │   ├── retailers.yaml         # Stores: selectors, reputation, known APIs, cashback
-│   ├── quality_sources.yaml   # Quality sources: RTings, NotebookCheck, TechPowerUp, YouTube BR
-│   ├── alerts.db              # SQLite: active alerts + trigger history
-│   └── baselines/             # Per-subcategory baseline models (JSON)
+│   └── quality_sources.yaml   # Quality sources: RTings, NotebookCheck, TechPowerUp, YouTube BR
 │
 ├── ui/                        # AI as interface
 │   ├── __init__.py
-│   ├── cli.py                 # Typer: `merreis descobrir`, `validar`, `monitorar`, `alertas`, `catalogo`, `dashboard`
+│   ├── cli.py                 # Typer: `merreis descobrir`, `validar`, `catalogo`, `dashboard`
 │   ├── tui.py                 # Textual: interactive dashboard with 4-section table, drill-down
-│   ├── api.py                 # FastAPI: /discover, /validate, /watch, /alerts, /catalog
+│   ├── api.py                 # FastAPI: /discover, /validate, /catalog
 │   └── formatters.py          # Output: markdown tables + JSON + evidence (links + snapshots)
 │
 ├── skills/                    # ECC skills + custom
-│   └── merreis-value-curve/   # Main skill: orchestrates researcher → analyst → validator → monitor → builder
+│   └── merreis-value-curve/   # Main skill: orchestrates researcher → analyst → validator → builder
 │       ├── SKILL.md
 │       └── hooks/
 │
@@ -144,7 +139,7 @@ merreis/
 
 ---
 
-## 4. Data Flow: Fetcher → Normalizer → Verifier → Baseline → Scorer → Store
+## 4. Data Flow: Fetcher → Normalizer → Verifier → Baseline → Scorer → Session Log
 
 ```
 ┌─────────────┐     ┌──────────────┐     ┌─────────────┐     ┌─────────────┐
@@ -162,192 +157,35 @@ merreis/
 └─────────────┘     └──────────────┘     └──────────────┘     └──────┬──────┘
                                                                        │
 ┌─────────────┐     ┌──────────────┐     ┌─────────────┐             │
-│   STORE     │◀────│   SCORER     │◀────┤             │             │
-│             │     │              │     │             │             │
-│ Input:      │     │ Input:       │     │             │             │
-│ - All above │     │ - Verified   │     │             │             │
-│   entities  │     │   Offers     │     │             │             │
-│ - Scored    │     │ - Baseline   │     │             │             │
-│   Products  │     │ - Quality    │     │             │             │
-│ - Alerts    │     │   Scores     │     │             │             │
+│ SESSION LOG │◀────│   SCORER     │◀────┤             │             │
+│   + CACHE   │     │              │     │             │             │
+│             │     │ Input:       │     │             │             │
+│ Input:      │     │ - Verified   │     │             │             │
+│ - All above │     │   Offers     │     │             │             │
+│   entities  │     │ - Baseline   │     │             │             │
+│ - Scored    │     │ - Quality    │     │             │             │
+│   Products  │     │   Scores     │     │             │             │
 │             │     │ Output:      │     │             │             │
 │ Output:     │     │ - Scored     │     │             │             │
-│ - Persisted │     │   Product[]  │     │             │             │
-│   state     │     │   (4-section)│     │             │             │
-└─────────────┘     └──────────────┘     └─────────────┘             │
-        │                   │                                        │
-        │                   ▼                                        │
-        │          ┌──────────────┐                                  │
-        │          │  SCHEDULER   │                                  │
-        │          │  (Alerts)    │                                  │
-        │          │              │                                  │
-        └─────────▶│ Re-runs      │                                  │
-                   │ fetcher →    │                                  │
-                   │ scorer for   │                                  │
-                   │ active alerts│                                  │
-                   └──────────────┘                                  │
+│ - Session   │     │   Product[]  │     │             │             │
+│   summary   │     │   (4-section)│     │             │             │
+│ - Cache     │     └──────────────┘     └─────────────┘             │
+│   writes    │                                                        │
+└─────────────┘                                                        │
 ```
 
 **Key Invariants:**
-1. **Fetcher** never writes to Store — only returns raw data
+1. **Fetcher** never writes to Session Log — only returns raw data
 2. **Normalizer** is pure function: `raw_data → canonical_models` (testable, no side effects)
 3. **Verifier** enriches with catalog data, computes `price_effective`, validates identity
-4. **Baseline** is trained per subcategory, persisted to `data/baselines/`, versioned
+4. **Baseline** is trained per subcategory from current session's verified offers + quality scores
 5. **Scorer** produces final `ScoredProduct` with classification — single source of truth for UI
-6. **Store** is the only persistence layer — all modules read/write through it
+5. **Session Log** is the only persistence — append-only markdown + JSONL evidence
+6. **Cache** is ephemeral — quality scores (7d TTL), offers (1h TTL), auto-expires
 
 ---
 
-## 5. Database Schema (SQLite via SQLModel)
-
-```sql
--- products: canonical product catalog
-CREATE TABLE products (
-    id              TEXT PRIMARY KEY,           -- slug: "sony-wh-1000xm5"
-    name            TEXT NOT NULL,
-    category        TEXT NOT NULL,              -- "headphones", "laptops", "gpus"
-    subcategory     TEXT NOT NULL,              -- "over-ear-anc", "ultrabook", "rtx-40-series"
-    brand           TEXT NOT NULL,
-    model           TEXT NOT NULL,
-    identifiers_gtin    TEXT,                   -- JSON array of EAN/UPC
-    identifiers_mpn     TEXT,                   -- JSON array of MPN
-    identifiers_parts   TEXT,                   -- JSON array of part numbers
-    variants        TEXT,                       -- JSON: [{capacity, color, condition}]
-    specs_chave     TEXT,                       -- JSON: quality-determining specs
-    created_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    updated_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-CREATE INDEX idx_products_category ON products(category);
-CREATE INDEX idx_products_subcategory ON products(subcategory);
-CREATE INDEX idx_products_brand_model ON products(brand, model);
-
--- retailers: known stores with extraction config
-CREATE TABLE retailers (
-    id              TEXT PRIMARY KEY,           -- "kabum", "amazon_br", "mercadolivre"
-    name            TEXT NOT NULL,
-    base_url        TEXT NOT NULL,
-    reputation      TEXT NOT NULL,              -- "high", "medium", "low"
-    cashback_pct    REAL DEFAULT 0,
-    free_shipping_threshold REAL,
-    selectors       TEXT,                       -- JSON: CSS/XPath for price, seller, availability
-    api_config      TEXT,                       -- JSON: if official API exists
-    is_marketplace  BOOLEAN DEFAULT FALSE,
-    created_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-
--- offers: each price observation from a retailer
-CREATE TABLE offers (
-    id              TEXT PRIMARY KEY,           -- UUID
-    product_id      TEXT NOT NULL REFERENCES products(id),
-    retailer_id     TEXT NOT NULL REFERENCES retailers(id),
-    seller          TEXT,                       -- marketplace seller name
-    price_raw       REAL NOT NULL,
-    shipping        REAL DEFAULT 0,
-    payment_method  TEXT NOT NULL,              -- "pix", "boleto", "card_1x", "card_parcelado"
-    coupon_code     TEXT,
-    coupon_value    REAL DEFAULT 0,
-    cashback        REAL DEFAULT 0,
-    price_effective REAL NOT NULL,              -- price_raw + shipping - coupon - cashback
-    installments    INTEGER DEFAULT 1,
-    availability    TEXT NOT NULL,              -- "in_stock", "limited", "pre_order", "out_of_stock"
-    url             TEXT NOT NULL,
-    collected_at    TIMESTAMP NOT NULL,
-    evidence_hash   TEXT NOT NULL,              -- SHA256 of HTML snapshot
-    evidence_path   TEXT,                       -- path to stored HTML screenshot
-    FOREIGN KEY (product_id) REFERENCES products(id),
-    FOREIGN KEY (retailer_id) REFERENCES retailers(id)
-);
-CREATE INDEX idx_offers_product ON offers(product_id);
-CREATE INDEX idx_offers_retailer ON offers(retailer_id);
-CREATE INDEX idx_offers_collected ON offers(collected_at);
-CREATE INDEX idx_offers_effective_price ON offers(price_effective);
-
--- quality_scores: independent quality assessments
-CREATE TABLE quality_scores (
-    id              TEXT PRIMARY KEY,           -- UUID
-    product_id      TEXT NOT NULL REFERENCES products(id),
-    source          TEXT NOT NULL,              -- "rtings", "notebookcheck", "techpowerup", "youtube:canal"
-    overall         REAL NOT NULL,              -- 0-10 normalized
-    sub_scores      TEXT,                       -- JSON: category-specific scores
-    reviewer        TEXT,
-    url             TEXT NOT NULL,
-    date            DATE NOT NULL,
-    weight          REAL DEFAULT 1.0,           -- source reliability weight
-    created_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP
-);
-CREATE INDEX idx_quality_product ON quality_scores(product_id);
-CREATE INDEX idx_quality_source ON quality_scores(source);
-
--- baselines: logistic regression models per subcategory
-CREATE TABLE baselines (
-    subcategory     TEXT PRIMARY KEY,
-    model_params    TEXT NOT NULL,              -- JSON: regression coefficients
-    samples         INTEGER NOT NULL,
-    r_squared       REAL NOT NULL,
-    updated_at      TIMESTAMP NOT NULL,
-    version         INTEGER DEFAULT 1
-);
-
--- scored_products: computed results (materialized view, refreshed on scorer run)
-CREATE TABLE scored_products (
-    product_id      TEXT PRIMARY KEY REFERENCES products(id),
-    best_offer_id   TEXT REFERENCES offers(id),
-    quality_score   REAL NOT NULL,              -- weighted average of quality_scores
-    expected_quality REAL NOT NULL,             -- baseline.predict(price_effective)
-    efficiency_marginal REAL NOT NULL,          -- (quality - expected) / price_effective
-    residual        REAL NOT NULL,              -- quality - expected
-    classification  TEXT NOT NULL,              -- "sweet_spot", "undervalued", "ferrari_deal", "overvalued", "avoid"
-    rationale       TEXT NOT NULL,
-    computed_at     TIMESTAMP NOT NULL
-);
-CREATE INDEX idx_scored_classification ON scored_products(classification);
-CREATE INDEX idx_scored_efficiency ON scored_products(efficiency_marginal);
-
--- alerts: user watch criteria
-CREATE TABLE alerts (
-    id              TEXT PRIMARY KEY,           -- UUID
-    product_id      TEXT REFERENCES products(id),   -- NULL = category watch
-    subcategory     TEXT,                       -- for category-level alerts
-    max_price       REAL,                       -- trigger when price_effective ≤ max_price
-    target_classification TEXT,                 -- trigger when classification matches
-    cep             TEXT,                       -- for shipping calculation
-    is_active       BOOLEAN DEFAULT TRUE,
-    created_at      TIMESTAMP DEFAULT CURRENT_TIMESTAMP,
-    last_checked    TIMESTAMP,
-    last_triggered  TIMESTAMP,
-    trigger_count   INTEGER DEFAULT 0
-);
-CREATE INDEX idx_alerts_active ON alerts(is_active);
-CREATE INDEX idx_alerts_product ON alerts(product_id);
-
--- alert_triggers: history of alert activations
-CREATE TABLE alert_triggers (
-    id              TEXT PRIMARY KEY,           -- UUID
-    alert_id        TEXT NOT NULL REFERENCES alerts(id),
-    offer_id        TEXT NOT NULL REFERENCES offers(id),
-    triggered_at    TIMESTAMP NOT NULL,
-    price_effective REAL NOT NULL,
-    classification  TEXT NOT NULL,
-    notified        BOOLEAN DEFAULT FALSE
-);
-CREATE INDEX idx_triggers_alert ON alert_triggers(alert_id);
-CREATE INDEX idx_triggers_time ON alert_triggers(triggered_at);
-
--- evidence: HTML snapshots for audit trail
-CREATE TABLE evidence (
-    hash            TEXT PRIMARY KEY,           -- SHA256
-    content         BLOB NOT NULL,              -- compressed HTML
-    source_url      TEXT NOT NULL,
-    collected_at    TIMESTAMP NOT NULL,
-    source_type     TEXT NOT NULL               -- "retailer", "quality", "comparator", "community"
-);
-```
-
----
-
-## 6. API Interfaces
-
-### 6.1 Internal API (Python Module Interface)
+## 5. Data Structures (Pydantic Models)
 
 ```python
 # core/models.py — Canonical schemas (Pydantic v2)
@@ -407,19 +245,11 @@ class ScoredProduct(BaseModel):
     residual: float
     classification: Classification  # Enum: sweet_spot, undervalued, ferrari_deal, overvalued, avoid
     rationale: str
-
-class Alert(BaseModel):
-    id: str
-    product_id: str | None
-    subcategory: str | None
-    max_price: float | None
-    target_classification: Classification | None
-    cep: str | None
-    is_active: bool
-    created_at: datetime
 ```
 
-### 6.2 Internal Module Functions
+---
+
+## 6. Internal Module Functions
 
 ```python
 # core/fetcher.py
@@ -437,7 +267,7 @@ def verify_offers(offers: list[Offer], products: list[Product], retailers: list[
 # core/baseline.py
 class BaselineEngine:
     def train(self, subcategory: str, offers: list[VerifiedOffer], quality: list[QualityScore]) -> Baseline:
-        """Logistic regression: price_effective → expected_quality. Persist to data/baselines/."""
+        """Logistic regression: price_effective → expected_quality. Returns Baseline (not persisted)."""
     def predict(self, baseline: Baseline, price: float) -> float:
         """Return expected_quality for given price."""
 
@@ -449,46 +279,24 @@ def score_products(
 ) -> list[ScoredProduct]:
     """Compute marginal efficiency, 2σ residuals, classify into 4 sections."""
 
-# core/store.py
-class Store:
-    # Products
-    def upsert_products(self, products: list[Product]) -> None
-    def get_products(self, category: str | None = None, subcategory: str | None = None) -> list[Product]
-    
-    # Offers
-    def insert_offers(self, offers: list[Offer]) -> None
-    def get_latest_offers(self, product_id: str) -> list[Offer]
-    def get_offers_for_scoring(self, subcategory: str) -> list[VerifiedOffer]
-    
-    # Quality
-    def upsert_quality_scores(self, scores: list[QualityScore]) -> None
-    
-    # Baselines
-    def save_baseline(self, baseline: Baseline) -> None
-    def load_baseline(self, subcategory: str) -> Baseline | None
-    
-    # Scored
-    def upsert_scored(self, scored: list[ScoredProduct]) -> None
-    def get_scored(self, classification: Classification | None = None) -> list[ScoredProduct]
-    
-    # Alerts
-    def create_alert(self, alert: Alert) -> str
-    def get_active_alerts(self) -> list[Alert]
-    def record_trigger(self, trigger: AlertTrigger) -> None
-    
-    # Evidence
-    def store_evidence(self, hash: str, content: bytes, meta: EvidenceMeta) -> None
-    def get_evidence(self, hash: str) -> bytes | None
+# core/session_log.py
+def write_session_log(cmd: str, category: str, budget: float, results: dict, baseline: dict, duration: float) -> Path:
+    """Append session_YYYYMMDD_HHMMSS.md to ~/.local/share/merreis/logs/"""
 
-# core/scheduler.py
-class AlertScheduler:
-    def add_alert_job(self, alert: Alert, callback: Callable) -> None
-    def remove_alert_job(self, alert_id: str) -> None
-    async def run_check(self, alert: Alert) -> list[AlertTrigger]:
-        """Fetch → normalize → verify → score → check trigger conditions."""
+def get_recent_context(category: str, hours: int = 24) -> dict:
+    """Load last N sessions, extract baseline/prices/cache age for agent context."""
+
+# core/cache.py
+def cache_get(key: str, max_age_hours: int = 168) -> dict | None:
+    """Load JSON from ~/.local/share/merreis/cache/{key}.json if fresh."""
+
+def cache_set(key: str, data: dict):
+    """Write JSON with _cached_at timestamp to ~/.local/share/merreis/cache/{key}.json"""
 ```
 
-### 6.3 External API (FastAPI)
+---
+
+## 7. External API (FastAPI)
 
 ```python
 # ui/api.py — OpenAPI spec generated automatically
@@ -511,27 +319,10 @@ async def validate(request: ValidateRequest):
     Output: verdict with verified offer, classification, rationale, evidence links
     """
 
-# POST /watch — Create price watch
-@app.post("/watch", response_model=WatchResponse)
-async def watch(request: WatchRequest):
-    """
-    Input: product_id OR subcategory, max_price, target_classification, cep
-    Output: alert_id
-    """
-
-# GET /alerts — List active alerts
-@app.get("/alerts", response_model=list[AlertSummary])
-async def list_alerts(active_only: bool = True)
-
-# DELETE /alerts/{alert_id}
-@app.delete("/alerts/{alert_id}")
-async def remove_alert(alert_id: str)
-
 # GET /catalog — Browse curated catalog
 @app.get("/catalog", response_model=CatalogResponse)
 async def catalog(category: str | None = None, subcategory: str | None = None)
 
-# GET /catalog/{product_id}
 @app.get("/catalog/{product_id}", response_model=ProductDetail)
 async def product_detail(product_id: str)
 
@@ -542,20 +333,17 @@ async def update_catalog(source: str | None = None)  # "rtings", "notebookcheck"
 # WebSocket /ws/dashboard — Real-time TUI/dashboard updates
 @app.websocket("/ws/dashboard")
 async def ws_dashboard(websocket: WebSocket):
-    """Push scored product updates, alert triggers"""
-```
+    """Push scored product updates"""
 
-**Request/Response Models:**
-
-```python
+# Request/Response Models (shared with CLI)
 class DiscoverRequest(BaseModel):
     category: str
     subcategory: str | None = None
     budget: float | None = None
-    use_case: str  # free text: "casa/trabalho", "programacao/estudos", "1440p/raytracing"
+    use_case: str  # "casa/trabalho", "programacao/estudos", "1440p/raytracing"
     cep: str | None = None
-    condition: Condition = Condition.NEW  # new, open_box, refurbished
-    priority: Priority = Priority.BEST_OVERALL  # best_overall, lowest_price, best_value
+    condition: Condition = Condition.NEW
+    priority: Priority = Priority.BEST_OVERALL
 
 class DiscoverResponse(BaseModel):
     category: str
@@ -580,18 +368,11 @@ class ValidateResponse(BaseModel):
     evidence_urls: list[str]
     warnings: list[str]
     verified_at: datetime
-
-class WatchRequest(BaseModel):
-    product_id: str | None = None
-    subcategory: str | None = None
-    max_price: float | None = None
-    target_classification: Classification | None = None
-    cep: str | None = None
 ```
 
 ---
 
-## 7. Configuration Management
+## 8. Configuration Management
 
 ```python
 # core/config.py — Pydantic Settings (validated, nested)
@@ -603,9 +384,11 @@ class Settings(BaseSettings):
     log_level: str = "INFO"
     data_dir: Path = Path.home() / ".local" / "share" / "merreis"
     
-    # Database
-    database_url: str = "sqlite:///{data_dir}/merreis.db"
-    alerts_database_url: str = "sqlite:///{data_dir}/alerts.db"
+    # Session Log + Cache
+    session_log_dir: Path = Path.home() / ".local" / "share" / "merreis" / "logs"
+    cache_dir: Path = Path.home() / ".local" / "share" / "merreis" / "cache"
+    cache_quality_ttl_hours: int = 168  # 7 days
+    cache_offers_ttl_hours: int = 1
     
     # Fetcher (Playwright)
     fetcher_headless: bool = True
@@ -615,14 +398,8 @@ class Settings(BaseSettings):
     fetcher_screenshot_on_error: bool = True
     fetcher_stealth: bool = True
     
-    # Scheduler
-    scheduler_check_interval_minutes: int = 30
-    scheduler_max_instances: int = 1
-    scheduler_timezone: str = "America/Sao_Paulo"
-    
     # Baseline
     baseline_min_samples: int = 20
-    baseline_retrain_interval_hours: int = 24
     baseline_outlier_threshold_sigma: float = 2.0
     
     # Scorer
@@ -635,7 +412,7 @@ class Settings(BaseSettings):
     }
     
     # Brazil-specific
-    default_cep: str = "01310-000"  # São Paulo fallback
+    default_cep: str = "01310-000"
     allowed_domains: list[str] = [
         "amazon.com.br", "mercadolivre.com.br", "magazineluiza.com.br",
         "kabum.com.br", "pichau.com.br", "terabyteshop.com.br",
@@ -658,9 +435,7 @@ class Settings(BaseSettings):
         env_nested_delimiter = "__"
         extra = "ignore"
 
-# Usage:
-# settings = Settings()
-# Settings _must_ be instantiated once at startup, passed as dependency
+# Usage: settings = Settings()  (instantiated once at startup, passed as dependency)
 ```
 
 **Configuration Files (precedence: CLI args > env vars > .env > secrets.yaml > defaults):**
@@ -670,9 +445,9 @@ class Settings(BaseSettings):
 
 ---
 
-## 8. Deployment Strategy
+## 9. Deployment Strategy
 
-### 8.1 PyPI Package (`pip install merreis`)
+### 9.1 PyPI Package (`pip install merreis`)
 
 ```toml
 # pyproject.toml (Hatch)
@@ -695,8 +470,6 @@ dependencies = [
     "playwright>=1.40",
     "pydantic>=2.7",
     "pydantic-settings>=2.3",
-    "sqlmodel>=0.0.14",
-    "apscheduler>=3.10",
     "ruff>=0.4",
     "black>=24.0",
     "mypy>=1.9",
@@ -745,7 +518,7 @@ warn_unused_configs = true
 disallow_untyped_defs = true
 ```
 
-### 8.2 Standalone Binary (PyInstaller)
+### 9.2 Standalone Binary (PyInstaller)
 
 ```yaml
 # .github/workflows/build-binary.yml
@@ -793,30 +566,35 @@ jobs:
 - Binary releases on GitHub — no Python needed, includes Chromium
 - Homebrew formula (optional): `brew install merreis`
 
-### 8.3 Runtime Data Directory
+### 9.3 Runtime Data Directory
 
 ```
 ~/.local/share/merreis/
-├── merreis.db              # Main SQLite database
-├── alerts.db               # Alerts + triggers
-├── baselines/              # JSON baseline models per subcategory
-├── evidence/               # HTML snapshots (SHA256 named)
-├── logs/                   # Structured logs (JSONL)
-└── config.yaml             # User overrides (generated on first run)
+├── logs/
+│   ├── session_20261130_143022.md      # Session summaries (human + agent readable)
+│   ├── session_20261130_150110.md
+│   ├── evidence_20261130.jsonl          # Hook log-evidence (append-only)
+│   └── .active/
+│       └── sha1(url).json               # Advisory lock (avoids duplicate fetch)
+├── cache/
+│   ├── rtings_headphones.json           # Quality scores cache (TTL 7d)
+│   ├── notebookcheck_laptops.json
+│   └── offers_over-ear-anc_20261130.json # Session offers cache (TTL 1h)
+└── config.yaml                          # User overrides (generated on first run)
 ```
 
 ---
 
-## 9. Security Boundaries
+## 10. Security Boundaries
 
-### 9.1 Scraper Isolation
+### 10.1 Scraper Isolation
 
 ```
 ┌─────────────────────────────────────────────────────────────────┐
 │                      MERREIS PROCESS                             │
 │  ┌──────────────┐  ┌──────────────┐  ┌──────────────────────┐  │
 │  │   FETCHER    │  │  NORMALIZER  │  │   VERIFIER/SCORER    │  │
-│  │  (Playwright)│──▶│  (Pure fn)   │──▶│   (Pure fn + SQL)    │  │
+│  │  (Playwright)│──▶│  (Pure fn)   │──▶│   (Pure fn + Cache)  │  │
 │  │              │  │              │  │                      │  │
 │  │ • Chromium   │  │ • No I/O     │  │ • No network         │  │
 │  │ • Sandboxed  │  │ • No network │  │ • No browser         │  │
@@ -825,21 +603,22 @@ jobs:
 │         │                                                    │   │
 │         ▼                                                    ▼   │
 │  ┌──────────────────────────────────────────────────────────┐  │
-│  │                    STORE (SQLite)                         │  │
+│  │                    SESSION LOG + CACHE                    │  │
 │  │  • Only trusted data written                            │  │
 │  │  • Evidence hashes verified on read                     │  │
+│  │  • Cache auto-expires (TTL)                             │  │
 │  └──────────────────────────────────────────────────────────┘  │
 └─────────────────────────────────────────────────────────────────┘
 ```
 
 **Rules:**
-- **Fetcher** runs Playwright in headless mode with `--no-sandbox` disabled (uses OS sandbox)
+- **Fetcher** runs Playwright in headless mode with OS sandbox enabled
 - **Fetcher** never receives secrets — cookies/auth via environment only
 - **Normalizer/Verifier/Scorer** are pure functions — no network, no browser, no filesystem
-- **Store** is the only component with write access to databases
-- **Evidence** stored as SHA256-addressed blobs — content-addressed, tamper-evident
+- **Session Log + Cache** are the only persistence — append-only, content-addressed
+- **Evidence** stored as SHA256-addressed JSONL — tamper-evident
 
-### 9.2 Secrets Management
+### 10.2 Secrets Management
 
 ```yaml
 # ~/.config/merreis/secrets.yaml (gitignored, 600 permissions)
@@ -850,10 +629,10 @@ shopsavvy_api_key: "xxx"
 
 - **No secrets in repository** — verified by `security-reviewer` agent + pre-commit hook
 - **No credentials in code** — all external API keys via `Settings` (env/secrets.yaml)
-- **CEP handling** — accepted as CLI arg / API param, used for shipping calc, **never persisted** beyond alert scope
-- **HTML snapshots** — stored locally, never uploaded
+- **CEP handling** — accepted as CLI arg / API param, used for shipping calc, **never persisted**
+- **HTML snapshots** — stored locally in session logs, never uploaded
 
-### 9.3 Network Boundaries
+### 10.3 Network Boundaries
 
 - **Allowed domains only** — `Settings.allowed_domains` enforced by `validate-brazil-urls` hook
 - **No external POST** — only GET/HEAD for scraping
@@ -862,9 +641,9 @@ shopsavvy_api_key: "xxx"
 
 ---
 
-## 10. Integration Points: ECC Hooks, Skills, Agents
+## 11. Integration Points: ECC Hooks, Skills, Agents
 
-### 10.1 ECC Hooks (`.claude/settings.json` + `.claude/hooks/`)
+### 11.1 ECC Hooks (`.claude/settings.json` + `.claude/hooks/`)
 
 | Hook | Event | Script | Purpose |
 |------|-------|--------|---------|
@@ -875,7 +654,7 @@ shopsavvy_api_key: "xxx"
 | `lint-format` | `PostToolUse` (Write/Edit) | `hooks/lint-format.sh` | Auto ruff + black on save |
 | `test-on-stop` | `Stop` | `hooks/test-on-stop.sh` | Run pytest before session end |
 
-### 10.2 ECC Skills (`.claude/skills/`)
+### 11.2 ECC Skills (`.claude/skills/`)
 
 | Skill | Used By | Purpose |
 |-------|---------|---------|
@@ -890,7 +669,7 @@ shopsavvy_api_key: "xxx"
 | `api-connector-builder` | `merreis-builder` | Keepa/Zoom/retailer connectors |
 | `ponytail` (full/ultra) | `merreis-builder` | Minimal, YAGNI, readable code |
 
-### 10.3 Custom Merreis Agents (`.claude/agents/`)
+### 11.3 Custom Merreis Agents (`.claude/agents/`)
 
 ```markdown
 # merreis-researcher.md
@@ -923,15 +702,6 @@ hooks: [validate-brazil-urls, log-evidence]
 # Input: URL + optional CEP
 # Output: verified offer, classification, rationale, evidence
 
-# merreis-monitor.md
----
-name: merreis-monitor
-description: Continuous watch + alert triggering
-tools: [Read, Bash, WebFetch]
-hooks: [SubagentStart schedules, SubagentStop logs]
----
-# Manages alert lifecycle, triggers fetcher→scorer pipeline
-
 # merreis-builder.md
 ---
 name: merreis-builder
@@ -942,38 +712,36 @@ hooks: [tdd-enforcer, lint-format, test-on-stop]
 # The only agent that writes production code
 ```
 
-### 10.4 Main Skill: `merreis-value-curve`
+### 11.4 Main Skill: `merreis-value-curve`
 
 ```markdown
 # .claude/skills/merreis-value-curve/SKILL.md
 ---
 name: merreis-value-curve
-description: Orquestra pesquisa → análise → validação → monitoramento → build do Merreis
+description: Orquestra pesquisa → análise → validação → build do Merreis
 ---
 ## Comandos
 
 /merreis-value-curve discover <categoria> --orcamento <valor> --uso <descricao>
 /merreis-value-curve validar <url> --cep <cep>
-/merreis-value-curve monitorar <produto> --abaixo <preco> --cep <cep>
 /merreis-value-curve catalogo atualizar --fonte <rtings|notebookcheck|...>
 
 ## Orquestração Interna
 1. researcher → coleta multi-fonte paralela
 2. analyst → baseline + scoring + outliers
 3. validator → verifica ofertas específicas
-4. monitor → agenda alerts contínuos
-5. builder → implementa core/ + UI se necessário
+4. builder → implementa core/ + UI se necessário
 ```
 
 ---
 
-## 11. Appendix: Key Architectural Decisions Log
+## 12. Appendix: Key Architectural Decisions Log
 
 | Decision | Date | Rationale |
 |----------|------|-----------|
 | Standalone product, zero ECC runtime | 2026-11-30 | Deployable independently, no framework lock-in |
 | Python 3.11+ only | 2026-11-30 | Type hints, performance, ecosystem |
-| SQLite + SQLModel | 2026-11-30 | Embedded, portable, Pydantic integration |
+| Session logs + JSON cache (no SQLite) | 2026-11-30 | Simpler, always fresh, zero migrations, human-readable |
 | Playwright over Scrapy/Requests | 2026-11-30 | JS-heavy Brazilian retail sites |
 | TDD mandatory in `core/` | 2026-11-30 | Correctness of pipeline stages critical |
 | Logistic regression baseline | 2026-11-30 | Interpretable, works with small samples, probabilistic |
@@ -986,16 +754,13 @@ description: Orquestra pesquisa → análise → validação → monitoramento �
 
 ---
 
-## 12. Next Steps
+## 13. Next Steps
 
-1. **Planner** → Generate `docs/SPEC.md` with detailed function signatures
-2. **Architect** → Review this ARCHITECTURE.md, approve/amend
-3. **Chief-of-Staff** → Bootstrap ECC agents/hooks/skills in `.claude/`
-4. **Merreis-Researcher** → Populate `data/products.yaml`, `retailers.yaml`, `quality_sources.yaml`
-5. **Merreis-Builder** (with ponytail + tdd-workflow) → Implement `core/models.py` → `store.py` → `fetcher.py` → `normalizer.py` → `verifier.py` → `baseline.py` → `scorer.py` → `scheduler.py`
-6. **Merreis-Builder** → Implement `ui/cli.py`, `ui/tui.py`, `ui/api.py`
-7. **Skill Author** → Create `.claude/skills/merreis-value-curve/SKILL.md`
-8. **E2E Validation** → Test full pipeline on "fones over-ear ANC" category
+1. **Merreis-Researcher** → Populate `data/products.yaml`, `retailers.yaml`, `quality_sources.yaml`
+2. **Merreis-Builder** (with ponytail + tdd-workflow) → Implement `core/models.py` → `session_log.py` → `cache.py` → `fetcher.py` → `normalizer.py` → `verifier.py` → `baseline.py` → `scorer.py`
+3. **Merreis-Builder** → Implement `ui/cli.py`, `ui/tui.py`, `ui/api.py`
+3. **Skill Author** → Create `.claude/skills/merreis-value-curve/SKILL.md`
+4. **E2E Validation** → Test full pipeline on "fones over-ear ANC" category
 
 ---
 
